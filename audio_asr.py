@@ -1,10 +1,56 @@
 from __future__ import annotations
 import json
+import shlex
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 import numpy as np
+
+DEFAULT_GASR_FLAGS = [
+    "--stdin",
+    "--vad",
+    "--jsonl",
+    "--mode", "natcon",
+    "--chunk-t", "1",
+    "--casc-chunk-t", "4",
+    "--no-pass2-live",
+    "--spoken-punct",
+    "--ep",
+]
+
+
+def build_gasr_flags(custom_flags: str | None, replace_defaults: bool = False) -> list[str]:
+    extra = shlex.split(custom_flags) if custom_flags else []
+    if replace_defaults:
+        return extra
+
+    merged = list(DEFAULT_GASR_FLAGS)
+    i = 0
+    while i < len(extra):
+        tok = extra[i]
+        has_val = (
+            tok.startswith("--")
+            and "=" not in tok
+            and (i + 1 < len(extra))
+            and not extra[i + 1].startswith("-")
+        )
+        # Override same-named value flag cleanly if present in defaults
+        if tok in merged and has_val:
+            idx = merged.index(tok)
+            if idx + 1 < len(merged):
+                merged[idx + 1] = extra[i + 1]
+            i += 2
+        elif tok not in merged:
+            merged.append(tok)
+            if has_val:
+                merged.append(extra[i + 1])
+                i += 2
+            else:
+                i += 1
+        else:
+            i += 1
+    return merged
 
 
 @dataclass
@@ -17,31 +63,30 @@ class SpeechState:
     visible_count: int = 0
     last_word_reveal_t: float = 0.0
     last_activity_t: float = 0.0
+    instant_word_mode: bool = False
 
 
 class AudioAndGasrPipeline:
-    """
-    Reads 16kHz s16le mono PCM from PipeWire/PulseAudio (`parec`), computes
-    zero-latency RMS speech energy for Doomguy lip-sync, and streams PCM into
-    `biemster/gasr` for live word-by-word `--jsonl` transcription.
-    """
-
     def __init__(
         self,
         gasr_bin: str | None,
         gasr_models: str | None,
         mic_device: str | None = None,
-        fade_seconds: float = 5.0,
+        gasr_flags: str | None = None,
+        replace_gasr_flags: bool = False,
+        gasr_format: str = "auto",
+        fade_seconds: float = 3.0,
     ) -> None:
         self.gasr_bin = gasr_bin
         self.gasr_models = gasr_models
         self.mic_device = mic_device
+        self.gasr_flags = build_gasr_flags(gasr_flags, replace_defaults=replace_gasr_flags)
+        self.gasr_format = gasr_format
         self.fade_seconds = fade_seconds
         self.state = SpeechState()
         self._stop = threading.Event()
         self._parec_proc: subprocess.Popen | None = None
         self._gasr_proc: subprocess.Popen | None = None
-        self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
         parec_cmd = [
@@ -59,22 +104,7 @@ class AudioAndGasrPipeline:
         )
 
         if self.gasr_bin and self.gasr_models:
-            gasr_cmd = [
-                self.gasr_bin,
-                self.gasr_models,
-                "--stdin",
-                "--vad",
-                "--jsonl",
-                "--mode",
-                "natcon",
-                "--chunk-t",
-                "1",
-                "--casc-chunk-t",
-                "4",
-                "--no-pass2-live",
-                "--spoken-punct",
-                "--ep",
-            ]
+            gasr_cmd = [self.gasr_bin, self.gasr_models, *self.gasr_flags]
             self._gasr_proc = subprocess.Popen(
                 gasr_cmd,
                 stdin=subprocess.PIPE,
@@ -83,17 +113,16 @@ class AudioAndGasrPipeline:
                 text=True,
                 bufsize=1,
             )
-            t_asr = threading.Thread(target=self._read_gasr_jsonl, daemon=True)
-            t_asr.start()
-            self._threads.append(t_asr)
+            threading.Thread(target=self._read_gasr_stdout, daemon=True).start()
+            threading.Thread(target=self._drain_gasr_stderr, daemon=True).start()
 
-            t_err = threading.Thread(target=self._drain_gasr_stderr, daemon=True)
-            t_err.start()
-            self._threads.append(t_err)
+        threading.Thread(target=self._pump_audio, daemon=True).start()
 
-        t_audio = threading.Thread(target=self._pump_audio, daemon=True)
-        t_audio.start()
-        self._threads.append(t_audio)
+    def clear_transcript(self) -> None:
+        with self.state.lock:
+            self.state.final_words.clear()
+            self.state.partial_words.clear()
+            self.state.visible_count = 0
 
     def stop(self) -> None:
         self._stop.set()
@@ -107,7 +136,7 @@ class AudioAndGasrPipeline:
 
     def _pump_audio(self) -> None:
         assert self._parec_proc is not None and self._parec_proc.stdout is not None
-        chunk_bytes = 640  # 20 ms @ 16kHz s16le mono
+        chunk_bytes = 640
         noise_floor = 120.0
         hangover_until = 0.0
 
@@ -116,7 +145,6 @@ class AudioAndGasrPipeline:
             if not data:
                 break
 
-            # 1. Forward immediately to gasr stdin
             if self._gasr_proc is not None and self._gasr_proc.stdin is not None:
                 try:
                     self._gasr_proc.stdin.buffer.write(data)
@@ -124,7 +152,6 @@ class AudioAndGasrPipeline:
                 except BrokenPipeError:
                     pass
 
-            # 2. Compute zero-latency vocal envelope
             samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
             rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0
             if rms < noise_floor * 2.2:
@@ -143,58 +170,82 @@ class AudioAndGasrPipeline:
                 if speaking:
                     self.state.last_activity_t = now
 
-    def _read_gasr_jsonl(self) -> None:
+    def _read_gasr_stdout(self) -> None:
         assert self._gasr_proc is not None and self._gasr_proc.stdout is not None
-        for line in self._gasr_proc.stdout:
+        for raw_line in self._gasr_proc.stdout:
             if self._stop.is_set():
                 break
-            line = line.strip()
+            line = raw_line.strip()
             if not line:
                 continue
-            try:
-                evt = json.loads(line)
-            except json.JSONDecodeError:
-                continue
 
-            etype = evt.get("type")
+            use_json = self.gasr_format == "jsonl" or (
+                self.gasr_format == "auto" and line.startswith("{")
+            )
             now = time.monotonic()
-            with self.state.lock:
-                if etype == "partial":
-                    text = evt.get("pass1", "").strip()
-                    self.state.partial_words = text.split() if text else []
-                    self.state.last_activity_t = now
-                elif etype == "final":
-                    text = evt.get("text", "").strip()
-                    if text:
-                        self.state.final_words.extend(text.split())
-                        # Keep bounded rolling history
-                        if len(self.state.final_words) > 60:
-                            overflow = len(self.state.final_words) - 60
-                            self.state.final_words = self.state.final_words[overflow:]
-                            self.state.visible_count = max(0, self.state.visible_count - overflow)
-                    self.state.partial_words = []
-                    self.state.visible_count = min(
-                        max(self.state.visible_count, len(self.state.final_words)),
-                        len(self.state.final_words),
-                    )
-                    self.state.last_activity_t = now
+
+            if use_json:
+                try:
+                    evt = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                etype = evt.get("type")
+                with self.state.lock:
+                    if etype == "word":
+                        w = str(evt.get("word") or evt.get("text") or "").strip()
+                        if w:
+                            self.state.instant_word_mode = True
+                            self.state.final_words.append(w)
+                            self._trim_history_locked()
+                            self.state.visible_count = len(self.state.final_words)
+                            self.state.last_activity_t = now
+                    elif etype == "partial":
+                        text = str(evt.get("pass1", "")).strip()
+                        self.state.partial_words = text.split() if text else []
+                        self.state.last_activity_t = now
+                    elif etype == "final":
+                        text = str(evt.get("text", "")).strip()
+                        if text:
+                            self.state.final_words.extend(text.split())
+                            self._trim_history_locked()
+                        self.state.partial_words = []
+                        self.state.visible_count = min(
+                            max(self.state.visible_count, len(self.state.final_words)),
+                            len(self.state.final_words),
+                        )
+                        self.state.last_activity_t = now
+            else:
+                # Real-time one-line-per-word mode from gasr
+                words = line.split()
+                if words:
+                    with self.state.lock:
+                        self.state.instant_word_mode = True
+                        self.state.final_words.extend(words)
+                        self._trim_history_locked()
+                        self.state.partial_words = []
+                        self.state.visible_count = len(self.state.final_words)
+                        self.state.last_activity_t = now
+
+    def _trim_history_locked(self) -> None:
+        if len(self.state.final_words) > 60:
+            overflow = len(self.state.final_words) - 60
+            self.state.final_words = self.state.final_words[overflow:]
+            self.state.visible_count = max(0, self.state.visible_count - overflow)
 
     def _drain_gasr_stderr(self) -> None:
         assert self._gasr_proc is not None and self._gasr_proc.stderr is not None
         for line in self._gasr_proc.stderr:
             if self._stop.is_set():
                 break
-            # Surface critical startup messages in terminal
             if line.strip():
                 print(f"[gasr] {line.rstrip()}")
 
-    def snapshot(self) -> tuple[float, bool, list[str], str]:
-        """Return (rms_norm, is_speaking, visible_words, full_latest_text)."""
+    def snapshot(self) -> tuple[float, bool, list[str], str, str]:
+        """Return (rms_norm, is_speaking, visible_words, current_word, latest_text)."""
         now = time.monotonic()
         with self.state.lock:
             all_words = self.state.final_words + self.state.partial_words
 
-            # Clear old captions cleanly after silence timeout
             if (
                 all_words
                 and not self.state.is_speaking
@@ -205,14 +256,14 @@ class AudioAndGasrPipeline:
                 self.state.visible_count = 0
                 all_words = []
 
-            # Word-by-word reveal cadence (~55 ms per word pop-in)
             if self.state.visible_count > len(all_words):
                 self.state.visible_count = len(all_words)
             elif self.state.visible_count < len(all_words):
-                if now - self.state.last_word_reveal_t >= 0.055:
+                if self.state.instant_word_mode or (now - self.state.last_word_reveal_t >= 0.055):
                     self.state.visible_count += 1
                     self.state.last_word_reveal_t = now
 
             visible = all_words[: self.state.visible_count]
+            current_word = visible[-1] if visible else ""
             latest_text = " ".join(all_words)
-            return self.state.rms_norm, self.state.is_speaking, visible, latest_text
+            return self.state.rms_norm, self.state.is_speaking, visible, current_word, latest_text

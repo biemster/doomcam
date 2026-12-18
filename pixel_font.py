@@ -1,7 +1,6 @@
 from __future__ import annotations
 import numpy as np
 
-# 5x7 crisp retro pixel glyphs (no external .ttf dependencies needed)
 _RAW_GLYPHS: dict[str, tuple[str, ...]] = {
     " ": (".....", ".....", ".....", ".....", ".....", ".....", "....."),
     ".": (".....", ".....", ".....", ".....", ".....", "..##.", "..##."),
@@ -15,12 +14,16 @@ _RAW_GLYPHS: dict[str, tuple[str, ...]] = {
     "-": (".....", ".....", ".....", ".###.", ".....", ".....", "....."),
     "_": (".....", ".....", ".....", ".....", ".....", ".....", "#####"),
     "+": (".....", "..#..", "..#..", "#####", "..#..", "..#..", "....."),
+    "=": (".....", ".....", "#####", ".....", "#####", ".....", "....."),
+    "*": (".....", "#.#.#", ".###.", "#####", ".###.", "#.#.#", "....."),
     "/": ("....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#...."),
     "(": ("...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#."),
     ")": (".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#..."),
     "[": (".###.", ".#...", ".#...", ".#...", ".#...", ".#...", ".###."),
     "]": (".###.", "...#.", "...#.", "...#.", "...#.", "...#.", ".###."),
     "%": ("##..#", "##.#.", "...#.", "..#..", ".#...", "#..##", "#..##"),
+    "$": ("..#..", ".####", "#.#..", ".###.", "..#.#", "####.", "..#.."),
+    "&": (".##..", "#..#.", "#.#..", ".#...", "#.#.#", "#..#.", ".##.#"),
     "0": (".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."),
     "1": ("..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###."),
     "2": (".###.", "#...#", "....#", "..##.", ".#...", "#....", "#####"),
@@ -91,6 +94,12 @@ GLYPHS: dict[str, np.ndarray] = {
 }
 
 
+def measure_text(text: str, scale: int = 1) -> tuple[int, int]:
+    if not text:
+        return 0, 7 * scale
+    return (len(text) * 6 - 1) * scale, 7 * scale
+
+
 def draw_text(
     canvas: np.ndarray,
     x: int,
@@ -98,9 +107,10 @@ def draw_text(
     text: str,
     color: tuple[int, int, int] = (252, 232, 88),
     shadow: tuple[int, int, int] | None = (0, 0, 0),
+    outline: tuple[int, int, int] | None = None,
     scale: int = 1,
 ) -> None:
-    """Blit crisp pixel text with LucasArts-style drop shadow onto an RGB canvas."""
+    """Blit crisp pixel text with drop shadow and/or full pixel outline."""
     h, w, _ = canvas.shape
     cx = x
     step = 6 * scale
@@ -108,10 +118,15 @@ def draw_text(
         mask = GLYPHS.get(ch, GLYPHS.get(ch.upper(), GLYPHS[" "]))
         if scale > 1:
             mask = np.repeat(np.repeat(mask, scale, axis=0), scale, axis=1)
-        gh, gw = mask.shape
 
-        if shadow is not None:
+        if outline is not None:
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    if ox or oy:
+                        _blit_mask(canvas, cx + ox, y + oy, mask, outline, w, h)
+        elif shadow is not None:
             _blit_mask(canvas, cx + scale, y + scale, mask, shadow, w, h)
+
         _blit_mask(canvas, cx, y, mask, color, w, h)
         cx += step
 
