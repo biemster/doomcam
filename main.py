@@ -30,9 +30,10 @@ def parse_args() -> argparse.Namespace:
     # Portrait source & 8-bit analysis mode
     p.add_argument("--sprites-gif", default=None, help="Animated GIF sprite path (auto-keys background + adds lip-sync)")
     p.add_argument("--no-gif-rig", action="store_true", help="Play GIF frames without synthesizing overlay mouth movement")
+    p.add_argument("--no-gif-pixelate", action="store_true", help="Keep original GIF resolution instead of downsampling to 8-bit grid")
     p.add_argument("--portrait-image", default=None, help="Portrait photo path to convert into an 8-bit talking rig")
-    p.add_argument("--pixel-size", default="32x40", help="8-bit target pixel dimensions WxH for --portrait-image")
-    p.add_argument("--palette", default="adaptive", choices=("adaptive", "doom", "ega", "gameboy"))
+    p.add_argument("--pixel-size", default=None, help="Target 8-bit size WxH (default: ~25x30 for oversized GIFs, 32x40 for photos)")
+    p.add_argument("--palette", default=None, choices=("adaptive", "doom", "ega", "gameboy"))
     p.add_argument("--colors", type=int, default=32, help="Color count for adaptive palette quantization")
     p.add_argument("--dither", default="bayer", choices=("bayer", "floyd", "none"))
     p.add_argument("--mouth-box", default=None, help="Manual mouth rect x,y,w,h in sprite pixel coords")
@@ -46,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--gasr-models", default=None, help="Path to gasr models dir")
     p.add_argument("--gasr-flags", default=None, help="Extra/override flags passed to gasr (quoted string)")
     p.add_argument("--no-default-gasr-flags", action="store_true", help="Pass only --gasr-flags verbatim")
-    p.add_argument("--gasr-format", default="auto", choices=("auto", "jsonl", "word-line"), help="ASR output format (supports 1 word per line)")
+    p.add_argument("--gasr-format", default="auto", choices=("auto", "words", "word-line", "jsonl"), help="ASR output format (default: auto / --words 1 word per line)")
     p.add_argument("--fade-seconds", type=float, default=None, help="Silence timeout before clearing text")
 
     # Triggers & hotkeys
@@ -79,19 +80,24 @@ def _setup_fifo(path: str | None) -> int | None:
 def main() -> int:
     args = parse_args()
     mouth_box = _parse_mouth_box(args.mouth_box)
-    pw, ph = (int(v) for v in args.pixel_size.lower().split("x"))
+    pixel_size = (
+        tuple(int(v) for v in args.pixel_size.lower().split("x"))
+        if args.pixel_size
+        else None
+    )
 
     if args.sprites_gif or args.portrait_image:
         face_gen: ProceduralDoomFace | SpritePortraitRenderer = SpritePortraitRenderer(
             gif_path=args.sprites_gif,
             portrait_image_path=args.portrait_image,
-            pixel_size=(pw, ph),
+            pixel_size=pixel_size,
             palette=args.palette,
             colors=args.colors,
-            dither=args.dither,
+            dither=args.dither if args.portrait_image else "none",
             mouth_box=mouth_box,
             auto_eyes=not args.no_auto_eyes,
             gif_rig=not args.no_gif_rig,
+            gif_pixelate=not args.no_gif_pixelate,
             key_bg=not args.no_key_bg,
         )
         if args.export_rig and isinstance(face_gen, SpritePortraitRenderer):

@@ -7,7 +7,14 @@ import time
 from dataclasses import dataclass, field
 import numpy as np
 
-DEFAULT_GASR_FLAGS = [
+DEFAULT_WORDS_GASR_FLAGS = [
+    "--stdin",
+    "--words",
+    "--mode", "natcon",
+    "--prior-w-pass1", "0.26",
+]
+
+DEFAULT_JSONL_GASR_FLAGS = [
     "--stdin",
     "--vad",
     "--jsonl",
@@ -20,12 +27,17 @@ DEFAULT_GASR_FLAGS = [
 ]
 
 
-def build_gasr_flags(custom_flags: str | None, replace_defaults: bool = False) -> list[str]:
+def build_gasr_flags(
+    custom_flags: str | None,
+    replace_defaults: bool = False,
+    gasr_format: str = "auto",
+) -> list[str]:
     extra = shlex.split(custom_flags) if custom_flags else []
     if replace_defaults:
         return extra
 
-    merged = list(DEFAULT_GASR_FLAGS)
+    use_jsonl = gasr_format == "jsonl" or (gasr_format == "auto" and "--jsonl" in extra)
+    merged = list(DEFAULT_JSONL_GASR_FLAGS if use_jsonl else DEFAULT_WORDS_GASR_FLAGS)
     i = 0
     while i < len(extra):
         tok = extra[i]
@@ -80,7 +92,11 @@ class AudioAndGasrPipeline:
         self.gasr_bin = gasr_bin
         self.gasr_models = gasr_models
         self.mic_device = mic_device
-        self.gasr_flags = build_gasr_flags(gasr_flags, replace_defaults=replace_gasr_flags)
+        self.gasr_flags = build_gasr_flags(
+            gasr_flags,
+            replace_defaults=replace_gasr_flags,
+            gasr_format=gasr_format,
+        )
         self.gasr_format = gasr_format
         self.fade_seconds = fade_seconds
         self.state = SpeechState()
@@ -94,7 +110,7 @@ class AudioAndGasrPipeline:
             "--format=s16le",
             "--rate=16000",
             "--channels=1",
-            "--latency-msec=40",
+            "--latency-msec=60",
         ]
         if self.mic_device:
             parec_cmd.extend(["-d", self.mic_device])
@@ -105,6 +121,7 @@ class AudioAndGasrPipeline:
 
         if self.gasr_bin and self.gasr_models:
             gasr_cmd = [self.gasr_bin, self.gasr_models, *self.gasr_flags]
+            print(f"[gasr] launching: {' '.join(gasr_cmd)}")
             self._gasr_proc = subprocess.Popen(
                 gasr_cmd,
                 stdin=subprocess.PIPE,
@@ -136,12 +153,13 @@ class AudioAndGasrPipeline:
 
     def _pump_audio(self) -> None:
         assert self._parec_proc is not None and self._parec_proc.stdout is not None
-        chunk_bytes = 640
+        read_fn = getattr(self._parec_proc.stdout, "read1", self._parec_proc.stdout.read)
+        chunk_bytes = 1920  # up to 60ms @ 16kHz s16le mono; returns immediately on arrival
         noise_floor = 120.0
         hangover_until = 0.0
 
         while not self._stop.is_set():
-            data = self._parec_proc.stdout.read(chunk_bytes)
+            data = read_fn(chunk_bytes)
             if not data:
                 break
 
@@ -172,7 +190,10 @@ class AudioAndGasrPipeline:
 
     def _read_gasr_stdout(self) -> None:
         assert self._gasr_proc is not None and self._gasr_proc.stdout is not None
-        for raw_line in self._gasr_proc.stdout:
+        while not self._stop.is_set():
+            raw_line = self._gasr_proc.stdout.readline()
+            if not raw_line:
+                break
             if self._stop.is_set():
                 break
             line = raw_line.strip()

@@ -248,6 +248,7 @@ class VoiceTriggerEngine:
         self.enabled = enabled
         self._rules: list[tuple[re.Pattern[str], str]] = []
         self._cooldowns: dict[str, float] = {}
+        self._last_tail = "" 
 
         raw_rules = DEFAULT_VOICE_TRIGGERS
         if rules_path:
@@ -260,10 +261,13 @@ class VoiceTriggerEngine:
 
     def scan(self, text: str) -> list[str]:
         if not self.enabled or not text:
+            self._last_tail = ""
             return []
-        now = time.monotonic()
-        # Only inspect tail of transcript so old settled words don't re-trigger
         tail = " ".join(text.split()[-8:])
+        if tail == self._last_tail:
+            return []
+        self._last_tail = tail
+        now = time.monotonic()
         actions: list[str] = []
         for pat, act in self._rules:
             if pat.search(tail):
